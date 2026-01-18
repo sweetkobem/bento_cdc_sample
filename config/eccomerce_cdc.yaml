@@ -1,4 +1,3 @@
-# eccomerce_cdc.yaml
 logger:
   level: INFO
   format: logfmt
