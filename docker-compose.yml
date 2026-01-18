@@ -1,0 +1,10 @@
+services:
+  bento:
+    image: ghcr.io/warpstreamlabs/bento:latest
+    container_name: bento
+    command: ["-c", "/conf/eccomerce_cdc.yaml"]
+    volumes:
+      - ./config:/conf:ro
+    environment:
+      TZ: Asia/Jakarta
+    restart: unless-stopped

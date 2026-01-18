@@ -1,0 +1,144 @@
+# eccomerce_cdc.yaml
+logger:
+  level: INFO
+  format: logfmt
+
+# -------------------------
+# INPUT
+# -------------------------
+input:
+  kafka_franz:
+    seed_brokers:
+      - "{your kafka server}"
+    topics:
+      - "ecommerce_db.public.users"
+      - "ecommerce_db.public.products"
+    consumer_group: "bento-ecommerce"
+    client_id: "bento-ecommerce"
+    start_from_oldest: true
+
+# -------------------------
+# PIPELINE
+# -------------------------
+pipeline:
+  processors:
+    # Decode Avro from Schema Registry
+    - schema_registry_decode:
+        url: "{your schema regisrtry url}"
+        avro_raw_json: true
+        avro_nested_schemas: true 
+
+    # Map Avro JSON to unified root object
+    - bloblang: |
+        map unwrap_data {
+          root = match {
+            # unwrap single-key wrapper objects
+            this.type() == "object" && this.length() == 1 && this.exists("long")   => this.long,
+            this.type() == "object" && this.length() == 1 && this.exists("string") => this.string,
+
+            # recurse through objects/arrays
+            this.type() == "object" => this.map_each(item -> item.value.apply("unwrap_data")),
+            this.type() == "array"  => this.map_each(ele  -> ele.apply("unwrap_data")),
+
+            _ => this
+          }
+        }
+
+        let msg = this
+        let after = $msg.after.or($msg)
+        let topic = metadata("kafka_topic")
+        let m = $topic.re_find_object("(?P<table>[^.]+)$")
+        let table = $m.table.or(topic)
+
+        let row = if $after.type() == "object" && $after.length() == 1 {
+          $after.key_values().index(0).value
+        } else {
+          $after
+        }
+
+        # assign root as a flat JSON string
+        root = {}
+        root.row = $row.apply("unwrap_data")
+        root.topic = $topic
+        root.table = $table
+        root.kafka_partition = metadata("kafka_partition").number().or(0)
+        root.kafka_offset = metadata("kafka_offset").number().or(0)
+        root.ingested_at = now()
+
+    # Loging data process
+    - log:
+        level: INFO
+        fields_mapping: |
+          root.data = this
+
+# -------------------------
+# OUTPUT SWITCH
+# -------------------------
+output:
+  switch:
+    strict_mode: true
+    cases:
+      - check: this.table == "users"
+        output:
+          resource: ch_users
+      - check: this.table == "products"
+        output:
+          resource: ch_products
+
+# -------------------------
+# OUTPUT RESOURCES
+# -------------------------
+output_resources:
+  - label: ch_users
+    sql_insert:
+      driver: clickhouse
+      dsn: "{your clickhouse server}"
+      table: bronze_hot_ecommerce_user
+      columns:
+        - user_id
+        - name
+        - email
+        - password_hash
+        - phone
+        - created_at
+        - updated_at
+        - deleted_at
+      args_mapping: |
+        root = [
+          this.row.user_id.number().int64(),
+          this.row.name.string(),
+          this.row.email.string(),
+          this.row.password_hash.string(),
+          this.row.phone.string(),
+          (this.row.created_at / 1000000).round().ts_format("2006-01-02 15:04:05", "Asia/Jakarta").or(null),
+          (this.row.updated_at / 1000000).round().ts_format("2006-01-02 15:04:05", "Asia/Jakarta").or(null),
+          (this.row.deleted_at / 1000000).round().ts_format("2006-01-02 15:04:05", "Asia/Jakarta").or(null)
+        ]
+
+  - label: ch_products
+    sql_insert:
+      driver: clickhouse
+      dsn: "{your clickhouse server}"
+      table: bronze_hot_ecommerce_product
+      columns:
+        - product_id
+        - name
+        - description
+        - price
+        - stock_quantity
+        - category_id
+        - created_at
+        - updated_at
+        - deleted_at
+      args_mapping: |
+        root = [
+          this.row.product_id.number().int64(),
+          this.row.name.string(),
+          this.row.description.string(),
+          (("0x" + root.row.price.encode("hex")).int64().catch(null) / 100).or(null),
+          this.row.stock_quantity.number().int32(),
+          this.row.category_id.number().int64(),
+          (this.row.created_at / 1000000).round().ts_format("2006-01-02 15:04:05", "Asia/Jakarta").or(null),
+          (this.row.updated_at / 1000000).round().ts_format("2006-01-02 15:04:05", "Asia/Jakarta").or(null),
+          (this.row.deleted_at / 1000000).round().ts_format("2006-01-02 15:04:05", "Asia/Jakarta").or(null)
+        ]
